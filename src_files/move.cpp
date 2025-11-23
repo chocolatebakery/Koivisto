@@ -79,6 +79,9 @@ void move::printMoveBits(Move move, bool bitInfo) {
  * @return
  */
 std::string move::toString(const Move& move) {
+    if (!move) {
+        return "0000"; // UCI null/none move
+    }
     std::string res;
     res.append(bb::SQUARE_IDENTIFIER[getSquareFrom(move)]);
     res.append(bb::SQUARE_IDENTIFIER[getSquareTo(move)]);

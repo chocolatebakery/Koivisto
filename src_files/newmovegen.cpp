@@ -575,6 +575,11 @@ void moveGen::generateQuiet() {
 void moveGen::generateEvasions() {
     const U64 friendly = m_board->getTeamOccupiedBB(c);
     const U64 occupied = m_board->getOccupiedBB();
+    if (m_board->isAtomic()) {
+        // in atomic, generate all moves; legality will filter explosions
+        generateAll();
+        return;
+    }
     if(c == WHITE){
         generateKingMoves <WHITE, QS_EVASIONS>(m_board, occupied, friendly, this);
     }else{
@@ -588,23 +593,25 @@ void moveGen::generateAll() {
 
     U64 mask_quiet = ~ZERO;
     U64 mask_noisy = ~ZERO;
-    U64 checkers = m_board->getBoardStatus()->m_checkersBB;
+    U64 checkers = m_board->isAtomic() ? ZERO : m_board->getBoardStatus()->m_checkersBB;
 
-    // if more than 1 checker, we can only move with the king
-    if(bitCount(checkers) >= 2){
-        if(c == WHITE){
-            generateKingMoves <WHITE, GEN_QUIET>(m_board, occupied, friendly, this);
-            generateKingMoves <WHITE, GEN_NOISY>(m_board, occupied, friendly, this);
+    if(!m_board->isAtomic()) {
+        // if more than 1 checker, we can only move with the king
+        if(bitCount(checkers) >= 2){
+            if(c == WHITE){
+                generateKingMoves <WHITE, GEN_QUIET>(m_board, occupied, friendly, this);
+                generateKingMoves <WHITE, GEN_NOISY>(m_board, occupied, friendly, this);
+            }
+            else{
+                generateKingMoves <BLACK, GEN_QUIET>(m_board, occupied, friendly, this);
+                generateKingMoves <BLACK, GEN_NOISY>(m_board, occupied, friendly, this);
+            }
+            return;
+        } else if (bitCount(checkers) == 1) {
+            mask_quiet = IN_BETWEEN_SQUARES[bitscanForward(checkers)]
+                                           [bitscanForward(m_board->getPieceBB(c, KING))];
+            mask_noisy = checkers | mask_quiet;
         }
-        else{
-            generateKingMoves <BLACK, GEN_QUIET>(m_board, occupied, friendly, this);
-            generateKingMoves <BLACK, GEN_NOISY>(m_board, occupied, friendly, this);
-        }
-        return;
-    } else if (bitCount(checkers) == 1) {
-        mask_quiet = IN_BETWEEN_SQUARES[bitscanForward(checkers)]
-                                       [bitscanForward(m_board->getPieceBB(c, KING))];
-        mask_noisy = checkers | mask_quiet;
     }
 
     if(c == WHITE){

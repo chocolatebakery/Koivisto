@@ -20,7 +20,13 @@
 #include "../board.h"
 
 void nn::AccumulatorTable::use(bb::Color view, Board* board, nn::Evaluator& evaluator) {
-    const bb::Square king_sq   = bb::bitscanForward(board->getPieceBB(view, bb::KING));
+    const bb::U64 king_bb = board->getPieceBB(view, bb::KING);
+    if (king_bb == 0) {
+        std::memcpy(evaluator.history[evaluator.history_index].summation[view], inputBias,
+                    sizeof(int16_t) * HIDDEN_SIZE);
+        return;
+    }
+    const bb::Square king_sq   = bb::bitscanForward(king_bb);
     const bool       king_side = bb::fileIndex(king_sq) > 3;
     const int        ks_index  = kingSquareIndex(king_sq, view);
     

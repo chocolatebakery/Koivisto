@@ -41,6 +41,7 @@ TimeManager timeManager{};
 Board       board{};
 Search      searchObject;
 std::thread searchThread;
+bool        atomicVariant = true;
 
 /**
  * assuming the input to the engine has been split by spaces into the given vector, this function
@@ -94,7 +95,7 @@ void uci::mainloop(int argc, char* argv[]) {
               << " by K. Kahre, F. Eggers"
               << std::endl;
     
-    board = Board();
+    board = Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", atomicVariant);
     std::atexit(uci::quit);
     std::string line;
 
@@ -125,6 +126,7 @@ void uci::uci() {
     std::cout << "option name OwnBook type check default false" << std::endl;
     std::cout << "option name BookPath type string" << std::endl;
     std::cout << "option name SyzygyPath type string default" << std::endl;
+    std::cout << "option name UCI_Variant type combo default atomic var atomic" << std::endl;
     std::cout << "option name MoveOverhead type spin default 0 min 0 max 10000" << std::endl;
     std::cout << "option name MoveOverheadType type combo default PerMove var PerMove var PerGame" << std::endl;
     std::cout << "uciok" << std::endl;
@@ -212,6 +214,7 @@ void uci::processCommand(std::string str) {
     if (split.at(0) == "ucinewgame") {
         searchObject.clearHash();
         searchObject.clearHistory();
+        board = Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", atomicVariant);
     }
     if (split.at(0) == "uci") {
         uci::uci();
@@ -351,6 +354,9 @@ void uci::set_option(const std::string& name, const std::string& value) {
         if(value == "PerGame"){
             timeManager.setMoveOverheadType(PER_GAME);
         }
+    } else if (name == "UCI_Variant"){
+        atomicVariant = (value == "atomic");
+        board.setAtomic(atomicVariant);
     }
 }
 
@@ -380,7 +386,7 @@ void uci::debug(bool mode) {
  * @param moves
  */
 void uci::position_fen(const std::string& fen, const std::string& moves) {
-    board = Board {fen};
+    board = Board {fen, atomicVariant};
 
     if (moves.empty())
         return;
@@ -487,6 +493,7 @@ void uci::bench() {
     searchObject.disableInfoStrings();
     for (int i = 0; strcmp(Benchmarks[i], ""); i++) {
         Board b(Benchmarks[i]);
+        b.setAtomic(atomicVariant);
 
         TimeManager manager{};
         manager.setDepthLimit(13);

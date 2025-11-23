@@ -171,11 +171,16 @@ inline Depth computeLMR(Board* b, SearchData* sd, Depth depth, Depth ply, Score 
     // compute the lmr based on the depth, the amount of legal moves etc.
     // we dont want to reduce if its the first move we search, or a capture with a positive see
     // score or if the depth is too small. furthermore no queen promotions are reduced
-    Depth lmr       = (legalMoves < 2 - (hashMove != 0) + pv || depth <= 2
+    Depth baseRed = (legalMoves < 2 - (hashMove != 0) + pv || depth <= 2
                  || (isCapture && staticExchangeEval > 0)
                  || (isPromotion && (getPromotionPieceType(m) == QUEEN)))
                     ? 0
                     : lmrReductions[depth][legalMoves];
+    // In atomic we reduce less aggressively (tactical volatility)
+    Depth lmr = baseRed;
+    if (b->isAtomic() && lmr > 0) {
+        lmr = std::max<Depth>(0, lmr - 1);
+    }
     
     // increase reduction if we are behind a null move, depending on which side we are looking at.
     // this is a sound reduction in theory.
@@ -232,6 +237,32 @@ inline Depth computeLMR(Board* b, SearchData* sd, Depth depth, Depth ply, Score 
             lmr = 0;
     }
     return lmr;
+}
+
+static inline bool atomicExplosionThreat(Board* b, Color side) {
+    if (!b->isAtomic())
+        return false;
+    const U64 kingBB = b->getPieceBB(side, KING);
+    if (!kingBB)
+        return false;
+    const Square kSq = bitscanForward(kingBB);
+    const U64 area = attacks::KING_ATTACKS[kSq] | (ONE << kSq);
+    const Color opponent = !side;
+
+    U64 targets = area & b->getTeamOccupiedBB(side);
+    while (targets) {
+        Square sq = bitscanForward(targets);
+        if (b->isSquareCapturableWithoutSelfExplosion(opponent, sq, false))
+            return true;
+        targets = lsbReset(targets);
+    }
+
+    Square ep = b->getEnPassantSquare();
+    if (ep >= 0 && getBit(area, ep)) {
+        if (b->isSquareCapturableWithoutSelfExplosion(opponent, ep, true))
+            return true;
+    }
+    return false;
 }
 
 
@@ -392,6 +423,20 @@ Move Search::bestMove(Board* b, TimeManager* timeman, int threadId) {
         this->searchOverview.time  = timeman->elapsedTime();
         this->searchOverview.move  = best;
 
+        // safety: ensure best move is legal in the root position
+        if (best && !b->isLegal(best)) {
+            move::MoveList ml {};
+            generatePerftMoves(b, &ml);
+            best = 0;
+            for (int i = 0; i < ml.getSize(); ++i) {
+                if (b->isLegal(ml.getMove(i))) {
+                    best = ml.getMove(i);
+                    break;
+                }
+            }
+            this->searchOverview.move = best;
+        }
+
         // return the best move if it's the main thread
         return best;
     }
@@ -444,6 +489,17 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
         this->timeManager->stopSearch();
         return beta;
     }
+
+    if (b->isAtomic()) {
+        const U64 myKing  = b->getPieceBB(activePlayer, KING);
+        const U64 oppKing = b->getPieceBB(opponent, KING);
+        if (myKing == 0)
+            return -MAX_MATE_SCORE + ply;
+        if (oppKing == 0)
+            return  MAX_MATE_SCORE - ply;
+        if (b->kingsTouching())
+            return 0;
+    }
     
     // if its a draw by 3-fold or 50-move rule, we return a drawscore
     if (b->isDraw() && ply > 0) {
@@ -469,8 +525,9 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
         return 8 - (td->nodes & MASK<4>);
     }
 
-    // check if the active player is in check. used for various pruning decisions.
+    // check danger flags (only direct check to keep search fast)
     bool inCheck = b->isInCheck(activePlayer);
+    bool danger  = inCheck;
     
     // beside keeping track of the nodes, we need to keep track of the selective depth for this
     // thread.
@@ -614,13 +671,13 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
     // reset killer of granchildren
     sd->resetGrandchildrenKillers(activePlayer, ply);
 
-    if (!skipMove && !inCheck && !pv) {
+    if (!skipMove && !danger && !pv) {
         // *******************************************************************************************
         // razoring:
         // if a qsearch on the current position is far below beta at low depth, we can fail soft.
         // *******************************************************************************************
-        if (depth <= 3 && staticEval + RAZOR_MARGIN * depth < beta) {
-            score = qSearch(b, alpha, beta, ply, td);
+        if (!b->isAtomic() && depth <= 3 && staticEval + RAZOR_MARGIN * depth < beta) {
+            score = qSearch(b, alpha, beta, ply, td, inCheck);
             if (score < beta)
                 return score;
         }
@@ -630,12 +687,13 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
         // will definitely be above beta and stop the search here and fail soft. Also reuse information
         // from eval to prevent pruning if the opponent has multiple threats.
         // *******************************************************************************************
-        if (   depth        <= 7
+        if (   !b->isAtomic()
+            && depth        <= 7
             && staticEval   >= beta + (depth - (isImproving && !enemyThreats)) * FUTILITY_MARGIN
             && staticEval   <  MIN_MATE_SCORE)
             return staticEval;
 
-        if (depth == 1 && staticEval > beta + (isImproving ? 0 : 30) && !enemyThreats)
+        if (!b->isAtomic() && depth == 1 && staticEval > beta + (isImproving ? 0 : 30) && !enemyThreats)
             return beta;
 
         // *******************************************************************************************
@@ -644,12 +702,28 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
         // assume that we could achieve beta, so we can return early. Don't do nmp when the oponent
         // has threats or the position or we don't have non-pawn material.
         // *******************************************************************************************
-        if (staticEval >= beta + (5 > depth ? 30 : 0)
+        bool allowNMP = true;
+        if (b->isAtomic()) {
+            // atomic: only allow null move if depth is decent, no immediate threats and no captures available
+            moveGen capGen;
+            capGen.init(b);
+            move::Move cm;
+            bool hasCapture = false;
+            while ((cm = capGen.next())) {
+                if (move::isCapture(cm)) {
+                    hasCapture = true;
+                    break;
+                }
+            }
+            allowNMP = !hasCapture && enemyThreats == 0 && depth >= 4 && !inCheck;
+        }
+        if (allowNMP
+            && staticEval >= beta + (5 > depth ? 30 : 0)
             && !(depth < 5 && enemyThreats > 0)
             && !hasOnlyPawns(b, activePlayer)) {
             
-            Depth nmpDepthAdjustment = (depth / 4 + 3) * ONE_PLY;
-            Depth nmpFutilityAdjustment = 3;
+            Depth nmpDepthAdjustment = b->isAtomic() ? ONE_PLY * (depth / 5 + 1) : (depth / 4 + 3) * ONE_PLY;
+            Depth nmpFutilityAdjustment = b->isAtomic() ? 1 : 3;
             
             if(staticEval - beta < 300){
                 nmpFutilityAdjustment = (staticEval - beta) / FUTILITY_MARGIN;
@@ -680,7 +754,8 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
     // ***********************************************************************************************
 
     Score betaCut = beta + 130;
-    if (   !inCheck
+    if (   !b->isAtomic()
+        && !danger
         && !pv
         && !skipMove
         &&  depth > 4
@@ -724,7 +799,7 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
     }
 
     // ***********************************************************************************************
-    // internal iterative deepening by Ed Schröder::
+    // internal iterative deepening by Ed SchrÃ¶der::
     // http://talkchess.com/forum3/viewtopic.php?f=7&t=74769&sid=64085e3396554f0fba414404445b3120
     // ***********************************************************************************************
     if (depth >= 4 && !hashMove)
@@ -809,12 +884,13 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
                 if (mGen->shouldSkip())
                     continue;
                 
-                if (depth <= 7 && quiets >= lmp[isImproving][depth]) {
+                if (!b->isAtomic() && depth <= 7 && quiets >= lmp[isImproving][depth]) {
                     mGen->skip();
                 }
 
                 // prune quiet moves that are unlikely to improve alpha
-                if (!inCheck
+                if (!b->isAtomic()
+                    && !danger
                     && moveDepth <= 7
                     && MAX_IMPROVEMENT(sd, getSquareFrom(m), getSquareTo(m))
                                + moveDepth * FUTILITY_MARGIN + 100
@@ -828,7 +904,8 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
                 // if the history score for a move is really bad at low depth, dont consider this
                 // move.
                 // ***********************************************************************************
-                if (!inCheck
+                if (!b->isAtomic()
+                    && !danger
                     && sd->getHistories(m, activePlayer, b->getPreviousMove(),
                                         b->getPreviousMove(2), mainThreat)
                            < std::min(140 - 30 * (depth * (depth + isImproving)), 0)) {
@@ -841,7 +918,8 @@ Score Search::pvSearch(Board* b, Score alpha, Score beta, Depth depth, Depth ply
             // if the depth we are going to search the move at is small enough and the static exchange
             // evaluation for the given move is very negative, dont consider this quiet move as well.
             // ***************************************************************************************
-            if (moveDepth <= 5 + quiet * 3
+            if (!b->isAtomic()
+                && moveDepth <= 5 + quiet * 3
                 && (getCapturedPieceType(m)) < (getMovingPieceType(m))
                 && (isCapture ? mGen->lastSee : b->staticExchangeEvaluation(m)) <= (quiet ? -40 * moveDepth : -100 * moveDepth))
                 continue;
@@ -1074,6 +1152,21 @@ Score Search::qSearch(Board* b, Score alpha, Score beta, Depth ply, ThreadData* 
     UCI_ASSERT(b);
     UCI_ASSERT(td);
     UCI_ASSERT(beta > alpha);
+    UCI_ASSERT(ply >= 0);
+
+    const Color activePlayer = b->getActivePlayer();
+    const Color opponent = !activePlayer;
+    bool forced = inCheck;
+    if (b->isAtomic()) {
+        const U64 myKing  = b->getPieceBB(activePlayer, KING);
+        const U64 oppKing = b->getPieceBB(opponent, KING);
+        if (myKing == 0)
+            return -MAX_MATE_SCORE + ply;
+        if (oppKing == 0)
+            return  MAX_MATE_SCORE - ply;
+        if (b->kingsTouching())
+            return 0;
+    }
 
     // increase the nodes for this thread
     td->nodes++;
@@ -1110,7 +1203,7 @@ Score Search::qSearch(Board* b, Score alpha, Score beta, Depth ply, ThreadData* 
         }
         stand_pat = bestScore = en.eval;
     } else {
-        stand_pat = bestScore = inCheck ? -MAX_MATE_SCORE + ply : b->evaluate();
+        stand_pat = bestScore = forced ? -MAX_MATE_SCORE + ply : b->evaluate();
     }
 
     // we can also use the tt entry to adjust the evaluation.
@@ -1131,7 +1224,8 @@ Score Search::qSearch(Board* b, Score alpha, Score beta, Depth ply, ThreadData* 
 
     
     moveGen* mGen   = &td->generators[ply];
-    mGen->init(sd, b, ply, 0, b->getPreviousMove(), b->getPreviousMove(2), Q_SEARCH + inCheck, 0);
+    int qMode = Q_SEARCH + forced;
+    mGen->init(sd, b, ply, 0, b->getPreviousMove(), b->getPreviousMove(2), qMode, 0);
 
     // keping track of the best move for the transpositions
     Move        bestMove = 0;
@@ -1147,8 +1241,7 @@ Score Search::qSearch(Board* b, Score alpha, Score beta, Depth ply, ThreadData* 
         // if the depth is small enough and the static exchange evaluation for the given move is very
         // negative, dont consider this quiet move as well.
         // *******************************************************************************************
-        Score see =
-            (!inCheck && (isCapture(m) || isPromotion(m))) ? mGen->lastSee : 0;
+        Score see = (!inCheck && (isCapture(m) || isPromotion(m))) ? mGen->lastSee : 0;
         if (see < 0)
             continue;
         if (see + stand_pat > beta + 200)
@@ -1158,8 +1251,9 @@ Score Search::qSearch(Board* b, Score alpha, Score beta, Depth ply, ThreadData* 
         b->move<true>(m, table);
 
         bool  inCheckOpponent = b->isInCheck(b->getActivePlayer());
+        bool  oppForced       = inCheckOpponent;
 
-        Score score           = -qSearch(b, -beta, -alpha, ply + ONE_PLY, td, inCheckOpponent);
+        Score score           = -qSearch(b, -beta, -alpha, ply + ONE_PLY, td, oppForced);
 
         b->undoMove();
 

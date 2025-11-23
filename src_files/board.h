@@ -24,6 +24,7 @@
 #include "nn/eval.h"
 #include "transpositiontable.h"
 #include "util.h"
+#include "attacks.h"
 #include "vector"
 
 #include <ostream>
@@ -62,6 +63,11 @@ struct BoardStatus {
     bb::U64 m_checkersBB{};
     // bitboard of all pieces currently pinned (for the active side)
     bb::U64 m_pinnedBB{};
+
+    // atomic chess bookkeeping: pieces removed by explosions
+    uint8_t explosionCount{};
+    bb::Square explodedSquares[9]{};
+    bb::Piece  explodedPieces[9]{};
     
 };
 
@@ -83,6 +89,8 @@ class Board {
     
     // keeping track of the player who has to move
     bb::Color m_activePlayer;
+    // variant flag
+    bool m_atomic{false};
     
     // we have a stack of board-status. We compute a new board status with all relevant meta information with every
     // move. instead of computing the inverse, we simply pop from the stack
@@ -106,11 +114,17 @@ class Board {
    
     // updates pinners and checkers
     void updatePinnersAndCheckers();
+
+    // atomic helpers
+    [[nodiscard]] bool kingUnsafe(bb::Color side) const;
+    [[nodiscard]] bool squareCapturableWithoutSelfExplosion(bb::Color attacker, bb::Square target, bool allowEmpty = false) const;
     
     public:
+    // atomic helper exposed for search
+    [[nodiscard]] bool isSquareCapturableWithoutSelfExplosion(bb::Color attacker, bb::Square target, bool allowEmpty = false) const;
     // the default constructor uses a fen-representation of the board. if nothing is specified, the starting position
     // will be used
-    Board(const std::string& fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    Board(const std::string& fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", bool atomic = false);
     
     // instead of providing the fen, we can directly clone a board object.
     Board(const Board& board);
@@ -248,6 +262,17 @@ class Board {
     [[nodiscard]] inline bb::U64 getPieceTypeBB() const {return getPieceBB<bb::WHITE, piece_type>() | getPieceBB<bb::BLACK, piece_type>();}
     
     [[nodiscard]] bb::Score evaluate();
+
+    // variant helpers
+    void setAtomic(bool mode) { m_atomic = mode; }
+    [[nodiscard]] inline bool isAtomic() const { return m_atomic; }
+    [[nodiscard]] inline bool kingsTouching() const {
+        if (!m_atomic) return false;
+        const bb::U64 wk = getPieceBB(bb::WHITE, bb::KING);
+        const bb::U64 bk = getPieceBB(bb::BLACK, bb::KING);
+        if (!wk || !bk) return false;
+        return attacks::KING_ATTACKS[bb::bitscanForward(wk)] & bk;
+    }
 };
 
 #endif    // CHESSCOMPUTER_BOARD_H

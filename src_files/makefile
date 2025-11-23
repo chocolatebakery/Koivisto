@@ -12,6 +12,7 @@ _CXXSRCS  := $(_SRC)/*.cpp $(_SRC)/nn/*.cpp
 _CSRCS	  := $(_SRC)/syzygy/tbprobe.c
 _SRCS     := $(_CSRCS) $(_CXXSRCS)
 
+
 # engine name and version
 NAME       = Koivisto
 MINOR      = 2

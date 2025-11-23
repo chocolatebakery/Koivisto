@@ -36,7 +36,8 @@ constexpr float phaseValues[bb::N_PIECE_TYPES] {
  * will be used. This might crash if the given fen is illegal in its structure. e.g. not all rows/columns specified.
  * @param fen
  */
-Board::Board(const std::string& fen) {
+Board::Board(const std::string& fen, bool atomic) {
+    m_atomic = atomic;
     // first we set all piece occupancies to zero.
     for (int i = 0; i < N_PIECES; i++) {
         m_piecesBB[i] = 0;
@@ -178,6 +179,7 @@ Board& Board::operator=(const Board& board) {
     
     // we also need to copy the active player
     m_activePlayer = board.getActivePlayer();
+    m_atomic = board.m_atomic;
     
     // copying the piece board for each square
     for (int i = 0; i < N_SQUARES; i++) {
@@ -278,7 +280,75 @@ U64 Board::zobrist() const { return getBoardStatus()->zobrist; }
 /**
  * Returns true if the given player is in check by the opponent.
  */
+bool Board::squareCapturableWithoutSelfExplosion(Color attacker, Square target, bool allowEmpty) const {
+    const U64 targetBB = ONE << target;
+    if (!allowEmpty && !getBit(m_occupiedBB, target))
+        return false;
+
+    const Color defender = !attacker;
+    const U64 kingBB = getPieceBB(attacker, KING);
+    if (kingBB) {
+        const Square kingSq = bitscanForward(kingBB);
+        const U64 explosion = attacks::KING_ATTACKS[target] | targetBB;
+        if (getBit(explosion, kingSq))
+            return false;
+    }
+
+    // pawns
+    if (attacker == WHITE) {
+        if (getBit(m_piecesBB[WHITE_PAWN], target + SOUTH_EAST))
+            return true;
+        if (getBit(m_piecesBB[WHITE_PAWN], target + SOUTH_WEST))
+            return true;
+    } else {
+        if (getBit(m_piecesBB[BLACK_PAWN], target + NORTH_EAST))
+            return true;
+        if (getBit(m_piecesBB[BLACK_PAWN], target + NORTH_WEST))
+            return true;
+    }
+
+    // knights
+    if (attacks::KNIGHT_ATTACKS[target] & m_piecesBB[KNIGHT + attacker * 8])
+        return true;
+
+    // sliders
+    const U64 occ = m_occupiedBB;
+    const U64 rookAtt = attacks::lookUpRookAttacks(target, occ);
+    if (rookAtt & (m_piecesBB[ROOK + attacker * 8] | m_piecesBB[QUEEN + attacker * 8]))
+        return true;
+    const U64 bishAtt = attacks::lookUpBishopAttacks(target, occ);
+    if (bishAtt & (m_piecesBB[BISHOP + attacker * 8] | m_piecesBB[QUEEN + attacker * 8]))
+        return true;
+
+    // kings cannot capture in atomic
+    (void)defender;
+    return false;
+}
+
+// public wrapper for search to query explosive capture safety
+bool Board::isSquareCapturableWithoutSelfExplosion(Color attacker, Square target, bool allowEmpty) const {
+    return squareCapturableWithoutSelfExplosion(attacker, target, allowEmpty);
+}
+
+bool Board::kingUnsafe(Color side) const {
+    if (kingsTouching())
+        return false;
+
+    const U64 kingBB = getPieceBB(side, KING);
+    if (!kingBB)
+        return true;
+
+    const Square kSq = bitscanForward(kingBB);
+    Color opponent = !side;
+
+    // In atomic, "check" is only a direct capture of the king square (no indirect blast checks)
+    return squareCapturableWithoutSelfExplosion(opponent, kSq, false);
+}
+
 bool Board::isInCheck(Color player) const {
+    if (m_atomic) {
+        return kingUnsafe(player);
+    }
     return !!getBoardStatus()->m_checkersBB;
 }
 
@@ -383,6 +453,12 @@ void Board::replacePiece(Square sq, Piece piece) {
 void Board::updatePinnersAndCheckers(){
     Color us = getActivePlayer();
     Color them = !us;
+
+    if (m_atomic && getPieceBB(us, KING) == ZERO) {
+        getBoardStatus()->m_checkersBB = ONE;
+        getBoardStatus()->m_pinnedBB = ZERO;
+        return;
+    }
     
     // get king square as well as occupied bitboard by us
     Square kSq = bitscanForward(getPieceBB(us, KING));
@@ -394,12 +470,12 @@ void Board::updatePinnersAndCheckers(){
     U64 hor_sliders  = (getPieceBB(them, ROOK  ) | getPieceBB(them, QUEEN));
     
     // get static attacks to the king
-    U64 static_attacks = attacks::PAWN_ATTACKS  [kSq][us] & getPieceBB(them, PAWN) |
-                         attacks::KNIGHT_ATTACKS[kSq]     & getPieceBB(them, KNIGHT);
+    U64 static_attacks = (attacks::PAWN_ATTACKS  [kSq][us] & getPieceBB(them, PAWN)) |
+                         (attacks::KNIGHT_ATTACKS[kSq]     & getPieceBB(them, KNIGHT));
     
     // get potential dynamic attacks (check for blockers)
-    U64 slider_attacks = attacks::lookUpRookAttacks  (kSq, attackers) & hor_sliders |
-                         attacks::lookUpBishopAttacks(kSq, attackers) & vert_sliders;
+    U64 slider_attacks = (attacks::lookUpRookAttacks  (kSq, attackers) & hor_sliders) |
+                         (attacks::lookUpBishopAttacks(kSq, attackers) & vert_sliders);
     
     
     // output bitboard for checkers and pinned pieces
@@ -462,16 +538,10 @@ template<bool prefetch> void Board::move(Move m, TranspositionTable* table) {
     const Color     color   = getActivePlayer();
     const int       factor  = getActivePlayer() == WHITE ? 1 : -1;
 
-    Square          wKingSq = bitscanForward(m_piecesBB[WHITE_KING]);
-    Square          bKingSq = bitscanForward(m_piecesBB[BLACK_KING]);
-
     Piece           pTo     = pFrom;
-    PieceType       ptTo    = ptFrom;
-    PieceType       ptCap   = getCapturedPieceType(m);
 
     if(isPromotion(m)){
         pTo = getPromotionPiece(m);
-        ptTo = getPromotionPieceType(m);
     }
     
     // doing the initial move
@@ -543,10 +613,72 @@ template<bool prefetch> void Board::move(Move m, TranspositionTable* table) {
             this->setPiece(rookTarget, ROOK + 8 * color);
         }
     }
+
+    // atomic chess explosion handling
+    if (m_atomic && isCapture(m)) {
+        U64 explosionArea = attacks::KING_ATTACKS[sqTo] | (ONE << sqTo);
+        auto& status = newBoardStatus;
+        status.explosionCount = 0;
+        auto recordExplosion = [&](Square sq){
+            Piece victim = getPiece(sq);
+            if (victim == -1)
+                return;
+            status.explodedSquares[status.explosionCount] = sq;
+            status.explodedPieces[status.explosionCount] = victim;
+            status.explosionCount++;
+            unsetPiece(sq);
+        };
+
+        // capturing piece always explodes
+        recordExplosion(sqTo);
+
+        U64 adj = explosionArea & ~(ONE << sqTo);
+        while (adj) {
+            Square sq = bitscanForward(adj);
+            Piece victim = getPiece(sq);
+            if (victim != -1 && getPieceType(victim) != PAWN) {
+                recordExplosion(sq);
+            }
+            adj = lsbReset(adj);
+        }
+
+        for (uint8_t i = 0; i < status.explosionCount; ++i) {
+            const Square sq = status.explodedSquares[i];
+            const Piece pc = status.explodedPieces[i];
+            const PieceType pt = getPieceType(pc);
+            const Color c = getPieceColor(pc);
+            if (pt == ROOK) {
+                if (c == WHITE) {
+                    if (sq == A1) newBoardStatus.castlingRights &= ~(ONE << (WHITE_QUEENSIDE_CASTLING));
+                    if (sq == H1) newBoardStatus.castlingRights &= ~(ONE << (WHITE_KINGSIDE_CASTLING));
+                } else {
+                    if (sq == A8) newBoardStatus.castlingRights &= ~(ONE << (BLACK_QUEENSIDE_CASTLING));
+                    if (sq == H8) newBoardStatus.castlingRights &= ~(ONE << (BLACK_KINGSIDE_CASTLING));
+                }
+            } else if (pt == KING) {
+                newBoardStatus.castlingRights &= ~(ONE << (c * 2));
+                newBoardStatus.castlingRights &= ~(ONE << (c * 2 + 1));
+            }
+        }
+    }
+
     if constexpr (prefetch)
         table->prefetch(getBoardStatus()->zobrist);
-    
-    evaluator.processMove(this, m);
+
+    if (m_atomic) {
+        evaluator.addNewAccumulation();
+        const bool wKing = getPieceBB(WHITE, KING);
+        const bool bKing = getPieceBB(BLACK, KING);
+        if (wKing && bKing) {
+            evaluator.resetAccumulator(this, WHITE);
+            evaluator.resetAccumulator(this, BLACK);
+        } else {
+            evaluator.accumulator_is_initialised[WHITE] = true;
+            evaluator.accumulator_is_initialised[BLACK] = true;
+        }
+    } else {
+        evaluator.processMove(this, m);
+    }
     
     this->changeActivePlayer();
     this->computeNewRepetition();
@@ -571,6 +703,13 @@ void Board::undoMove() {
     const bool     isCap    = isCapture(m);
     const Color    color    = getActivePlayer();
     const int      factor   = getActivePlayer() == 0 ? 1 : -1;
+    const BoardStatus* status = getBoardStatus();
+
+    if (m_atomic && isCap) {
+        for (int i = static_cast<int>(status->explosionCount) - 1; i >= 0; --i) {
+            setPiece(status->explodedSquares[i], status->explodedPieces[i]);
+        }
+    }
     
     if (mType == EN_PASSANT) {
         setPiece(sqTo - 8 * factor, (1 - color) * 8);
@@ -607,7 +746,6 @@ void Board::move_null() {
                                        ONE,
                                        previousStatus->moveCounter + getActivePlayer(),
                                        ZERO,ZERO,ZERO});
-    BoardStatus &newBoardStatus = m_boardStatusHistory.back();
     changeActivePlayer();
     updatePinnersAndCheckers();
 }
@@ -672,10 +810,12 @@ template<Color attacker> U64 Board::getAttackedSquares() const {
         att |= attacks::lookUpBishopAttacks(s, m_occupiedBB);
         queens = lsbReset(queens);
     }
-    while (kings) {
-        const Square s = bitscanForward(kings);
-        att |= attacks::KING_ATTACKS[s];
-        kings = lsbReset(kings);
+    if (!m_atomic) {
+        while (kings) {
+            const Square s = bitscanForward(kings);
+            att |= attacks::KING_ATTACKS[s];
+            kings = lsbReset(kings);
+        }
     }
     
     return att;
@@ -688,6 +828,45 @@ template<Color attacker> U64 Board::getAttackedSquares() const {
  * @return
  */
 Score Board::staticExchangeEvaluation(Move m) const {
+    if (m_atomic) {
+        if (!isCapture(m))
+            return 0;
+
+        const Color mover = getActivePlayer();
+        const int factor  = mover == WHITE ? 1 : -1;
+        const Square sqTo = getSquareTo(m);
+
+        Score score = 0;
+        auto addExplosionLoss = [&](Piece pc, bool allowPawn) {
+            if (pc == -1)
+                return;
+            if (!allowPawn && getPieceType(pc) == PAWN)
+                return; // adjacent pawns are immune to explosions
+            const Score val = see_piece_vals[getPieceType(pc)];
+            score += getPieceColor(pc) == mover ? -val : val;
+        };
+
+        // captured piece (handle en passant separately)
+        if (isEnPassant(m)) {
+            const Square capSq = sqTo - 8 * factor;
+            addExplosionLoss(getPiece(capSq), true);
+        } else {
+            addExplosionLoss(getPiece(sqTo), true);
+        }
+
+        // capturing piece also explodes (use promoted piece type if any)
+        Piece movingPiece = isPromotion(m) ? getPromotionPiece(m) : getMovingPiece(m);
+        addExplosionLoss(movingPiece, true);
+
+        // adjacent pieces in the explosion radius
+        U64 adj = (attacks::KING_ATTACKS[sqTo] | (ONE << sqTo)) & ~(ONE << sqTo);
+        while (adj) {
+            const Square sq = bitscanForward(adj);
+            addExplosionLoss(getPiece(sq), false);
+            adj = lsbReset(adj);
+        }
+        return score;
+    }
     
     // track gains across captures
     int gain[32];
@@ -816,7 +995,7 @@ template<Color attacker> bool Board::isUnderAttack(Square square) const {
                || (attacks::lookUpBishopAttacks(square, m_occupiedBB) & (m_piecesBB[WHITE_QUEEN] |
                                                                          m_piecesBB[WHITE_BISHOP]))!= 0
                || (attacks::KNIGHT_ATTACKS[square]                    &  m_piecesBB[WHITE_KNIGHT]) != 0
-               || (attacks::KING_ATTACKS  [square]                    &  m_piecesBB[WHITE_KING])   != 0
+               || (!m_atomic && (attacks::KING_ATTACKS[square]        &  m_piecesBB[WHITE_KING])) != 0
                || ((shiftSouthEast(sqBB) | shiftSouthWest(sqBB))      &  m_piecesBB[WHITE_PAWN])   != 0;
     } else {
         return (  attacks::lookUpRookAttacks   (square, m_occupiedBB) & (m_piecesBB[BLACK_QUEEN] |
@@ -824,7 +1003,7 @@ template<Color attacker> bool Board::isUnderAttack(Square square) const {
                || (attacks::lookUpBishopAttacks(square, m_occupiedBB) & (m_piecesBB[BLACK_QUEEN] |
                                                                          m_piecesBB[BLACK_BISHOP]))!= 0
                || (attacks::KNIGHT_ATTACKS[square]                    &  m_piecesBB[BLACK_KNIGHT]) != 0
-               || (attacks::KING_ATTACKS  [square]                    &  m_piecesBB[BLACK_KING])   != 0
+               || (!m_atomic && (attacks::KING_ATTACKS[square]        &  m_piecesBB[BLACK_KING])) != 0
                || ((shiftNorthEast(sqBB) | shiftNorthWest(sqBB))      & m_piecesBB[BLACK_PAWN])    != 0;
     }
 }
@@ -858,11 +1037,15 @@ bool Board::givesCheck(Move m) {
     
     if (getActivePlayer() == BLACK) {
         opponentKing    = m_piecesBB[WHITE_KING];
-        opponentKingPos = bitscanForward(opponentKing);
     } else {
         opponentKing    = m_piecesBB[BLACK_KING];
-        opponentKingPos = bitscanForward(opponentKing);
     }
+
+    if (m_atomic && opponentKing == ZERO) {
+        return true;
+    }
+
+    opponentKingPos = bitscanForward(opponentKing);
     
     const U64 occ = m_occupiedBB;
     
@@ -984,6 +1167,27 @@ bool Board::givesCheck(Move m) {
  * @return
  */
 bool Board::isLegal(Move m) {
+    if (!m)
+        return false;
+    if (!isPseudoLegal(m))
+        return false;
+    if (m_atomic) {
+        if (getPieceType(getMovingPiece(m)) == KING && isCapture(m))
+            return false;
+
+        const Color movingSide = getActivePlayer();
+        this->move(m);
+        const U64 myKingBB  = getPieceBB(movingSide, KING);
+        const U64 oppKingBB = getPieceBB(!movingSide, KING);
+        if (oppKingBB == ZERO) {
+            this->undoMove();
+            return true; // exploded opponent king: win regardless of remaining check
+        }
+        bool ok = (myKingBB != ZERO) && !kingUnsafe(movingSide);
+        this->undoMove();
+        return ok;
+    }
+
     Square thisKing;
     U64    opponentQueenBitboard;
     U64    opponentRookBitboard;
@@ -1024,7 +1228,6 @@ bool Board::isLegal(Move m) {
     
     const Square sqFrom = getSquareFrom(m);
     const Square sqTo   = getSquareTo(m);
-    const bool   isCap  = isCapture(m);
     
     const U64 pinned = getBoardStatus()->m_pinnedBB;
     const U64 checkers = getBoardStatus()->m_checkersBB;
@@ -1097,6 +1300,7 @@ bool Board::isPseudoLegal(Move m) const {
     
     // don't capture your own pieces
     if((isCapture && !isEnPassant(m)) && getPieceColor(pieceTo) == getActivePlayer()) return false;
+    if(m_atomic && getPieceType(pieceFrom) == KING && isCapture) return false;
     
     // no capture should also not move to any square where there is a piece
     if(!(isCapture && !isEnPassant(m)) && (pieceTo != 0 || getPiece(sqTo) != -1)) return false;
@@ -1213,6 +1417,7 @@ bool Board::isPseudoLegal(Move m) const {
                      (kingSideCastle ? CASTLING_WHITE_KINGSIDE_MASK : CASTLING_WHITE_QUEENSIDE_MASK)
                    : (kingSideCastle ? CASTLING_BLACK_KINGSIDE_MASK : CASTLING_BLACK_QUEENSIDE_MASK));
                 if(canCastleMask == 0 && getCastlingRights(activePlayer * 2 + kingSideCastle)){
+                    if (getBoardStatus()->m_checkersBB) return false;
                     return true;
                 }
                 // we can exit early as this cannot be a capture
@@ -1353,6 +1558,10 @@ std::ostream& operator<<(std::ostream& os, Board& board) {
  */
 template<Color side> U64 Board::getPinnedPieces(U64& pinners) const {
     U64 pinned = 0;
+    if (m_atomic && getPieceBB(side, KING) == ZERO) {
+        pinners = 0;
+        return ZERO;
+    }
     
     const Square kingSq = bitscanForward(getPieceBB(side, KING));
     
@@ -1380,6 +1589,19 @@ template<Color side> U64 Board::getPinnedPieces(U64& pinners) const {
 }
 
 Score Board::evaluate(){
+    if (m_atomic) {
+        const bool whiteKingAlive = getPieceBB(WHITE, KING);
+        const bool blackKingAlive = getPieceBB(BLACK, KING);
+        if (whiteKingAlive && blackKingAlive && kingsTouching())
+            return 0;
+        if (whiteKingAlive && !blackKingAlive)
+            return bb::MAX_MATE_SCORE;
+        if (!whiteKingAlive && blackKingAlive)
+            return -bb::MAX_MATE_SCORE;
+        if (!whiteKingAlive && !blackKingAlive)
+            return 0;
+    }
+
     constexpr float evaluation_mg_scalar = 1.5;
     constexpr float evaluation_eg_scalar = 1.15;
 
